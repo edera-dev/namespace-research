@@ -35,6 +35,7 @@
 #include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -59,6 +60,8 @@ static int write_file(const char *path, const char *data) {
 #define NFT_MSG_NEWTABLE 0
 #define NFT_MSG_GETTABLE 1
 #define NFT_MSG_DELTABLE 2
+/* NFT_MSG_NEWCHAIN shares value 2 with DELTABLE — the kernel
+   disambiguates by subsystem context, not by message number alone. */
 #define NFT_MSG_NEWCHAIN 2
 #define NFT_MSG_DELCHAIN 4
 #define NFT_MSG_NEWRULE 6
@@ -589,9 +592,11 @@ static void stress_namespace_lifecycle(int iterations) {
  * ================================================================ */
 int main(int argc, char **argv) {
     printf("=== nftables Stress Tester (from user+net namespace) ===\n");
-    printf("Kernel: ");
-    fflush(stdout);
-    system("uname -r");
+    struct utsname uts;
+    if (uname(&uts) == 0)
+        printf("Kernel: %s\n", uts.release);
+    else
+        printf("Kernel: unknown\n");
     printf("This tool hammers nf_tables code paths that have historically\n");
     printf("produced CVEs. If the kernel has a bug, this may trigger it.\n\n");
 

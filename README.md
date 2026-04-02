@@ -5,6 +5,30 @@ Tools for measuring Linux user namespace kernel attack surface.
 These tools were used to produce the findings in [User Namespaces Trade UID
 Isolation for Kernel Attack Surface](https://edera.dev/stories/user-namespaces).
 
+## Warning
+
+These tools deliberately exercise bug-prone kernel code paths, including
+nftables subsystems responsible for dozens of CVEs since 2020. **They can
+crash, hang, or destabilize unpatched kernels.** `nft-stress` in particular
+targets historical vulnerability patterns (GC races, batch transaction
+commit/abort, verdict map double-free classes) with concurrent threads.
+
+**Always run in a disposable VM or container.** Never run against a
+production kernel or a system you cannot afford to lose.
+
+## Disclaimer
+
+These tools are provided strictly for **defensive security research,
+authorized testing, and academic purposes**. They measure kernel attack
+surface — they are not exploits, and they are not intended to be used to
+attack, disrupt, or gain unauthorized access to any system.
+
+By using these tools you accept full responsibility for how and where you
+run them. The authors and Edera, Inc. disclaim all liability for any damage,
+data loss, service disruption, or other consequences arising from use or
+misuse of this software. See [LICENSE](LICENSE) for the full terms, which
+include a "no warranty" provision.
+
 ## Tools
 
 ### userns-probe

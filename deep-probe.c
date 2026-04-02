@@ -39,6 +39,7 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <sys/utsname.h>
 #include <sys/xattr.h>
 
 static int write_file(const char *path, const char *data) {
@@ -182,6 +183,8 @@ static int setup_userns_mnt_net(void) {
 #define NFT_MSG_NEWTABLE 0
 #define NFT_MSG_GETTABLE 1
 #define NFT_MSG_DELTABLE 2
+/* NFT_MSG_NEWCHAIN shares value 2 with DELTABLE — the kernel
+   disambiguates by subsystem context, not by message number alone. */
 #define NFT_MSG_NEWCHAIN 2
 #define NFT_MSG_GETCHAIN 3
 #define NFT_MSG_DELCHAIN 4
@@ -872,9 +875,11 @@ static void test_namespace_nesting(void) {
  * ================================================================ */
 int main(int argc, char **argv) {
     printf("=== Deep Kernel Subsystem Exerciser via User Namespaces ===\n");
-    printf("Kernel: ");
-    fflush(stdout);
-    system("uname -r");
+    struct utsname uts;
+    if (uname(&uts) == 0)
+        printf("Kernel: %s\n", uts.release);
+    else
+        printf("Kernel: unknown\n");
     printf("This tool exercises the kernel code paths that user namespaces\n");
     printf("unlock for unprivileged users. Each successful operation means\n");
     printf("an unprivileged container process reached kernel code that was\n");
