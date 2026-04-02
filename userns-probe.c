@@ -34,6 +34,7 @@
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -731,6 +732,8 @@ static int probe_nested_userns_depth(void) {
 /* NFNL protocol families and messages */
 #define NFNL_SUBSYS_NFTABLES 10
 #define NFT_MSG_NEWTABLE 0
+/* NFT_MSG_NEWCHAIN shares value 2 with DELTABLE — the kernel
+   disambiguates by subsystem context, not by message number alone. */
 #define NFT_MSG_NEWCHAIN 2
 #define NFT_MSG_NEWRULE 6
 
@@ -916,9 +919,11 @@ static void run_test(const char *name, const char *subsystem,
 
 int main(int argc, char **argv) {
     printf("=== User Namespace Attack Surface Probe v2 ===\n");
-    printf("Kernel: ");
-    fflush(stdout);
-    system("uname -r");
+    struct utsname uts;
+    if (uname(&uts) == 0)
+        printf("Kernel: %s\n", uts.release);
+    else
+        printf("Kernel: unknown\n");
     printf("PID: %d, UID: %d, GID: %d\n", getpid(), getuid(), getgid());
     printf("Baseline context: uid 65534 (nobody), no userns\n");
     printf("Userns context:   uid 0 (mapped from 65534) inside user namespace\n\n");
