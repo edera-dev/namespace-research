@@ -47,11 +47,22 @@ typedef struct {
     const char *description;
     int baseline_errno;
     int userns_errno;
+    int ambient_errno;
 } probe_result_t;
 
 #define MAX_PROBES 512
 static probe_result_t results[MAX_PROBES];
 static int result_count = 0;
+
+/* Ambient mode measures the context the process was handed, rather than
+ * constructing a baseline and a user namespace to compare. It exists to
+ * compare container runtimes: a Sysbox container is already uid 0 inside a
+ * user namespace, while a stock container is uid 0 in the init user namespace
+ * behind a seccomp filter that denies creating one. The runtime sets the
+ * context, so the probe must not. */
+static int ambient_mode = 0;
+static int json_output = 0;
+static const char *run_label = "ambient";
 
 static int is_blocked(int err) {
     return (err == EPERM || err == EACCES);
@@ -115,6 +126,7 @@ static const char *errno_name(int err) {
 #define CTX_USERNS_NET  (1 << 2)   /* user + net ns */
 #define CTX_USERNS_PID  (1 << 3)   /* user + pid ns */
 #define CTX_USERNS_IPC  (1 << 4)   /* user + ipc ns */
+#define CTX_AMBIENT     (1 << 5)   /* run as-is: no setuid, no unshare */
 #define CTX_USERNS_ALL  (CTX_USERNS | CTX_USERNS_MNT | CTX_USERNS_NET)
 
 typedef int (*probe_fn_t)(void);
@@ -136,7 +148,12 @@ static int run_probe(probe_fn_t fn, int ctx) {
         close(pipefd[0]);
         close(syncfd[1]);
 
-        if (ctx & CTX_USERNS) {
+        if (ctx & CTX_AMBIENT) {
+            /* Run exactly as the runtime handed us: no uid change, no
+             * unshare. Whatever privilege the container was started with is
+             * the thing under measurement. */
+            close(syncfd[0]);
+        } else if (ctx & CTX_USERNS) {
             /* Create user namespace */
             int flags = CLONE_NEWUSER;
             if (ctx & CTX_USERNS_MNT) flags |= CLONE_NEWNS;
@@ -913,11 +930,131 @@ static void run_test(const char *name, const char *subsystem,
     r->name = name;
     r->subsystem = subsystem;
     r->description = desc;
+
+    if (ambient_mode) {
+        /* One column only. The comparison happens across runs, not within
+         * a run, so the baseline and userns contexts are not constructed. */
+        r->ambient_errno = run_probe(fn, CTX_AMBIENT);
+        r->baseline_errno = -1;
+        r->userns_errno = -1;
+        return;
+    }
+
+    r->ambient_errno = -1;
     r->baseline_errno = run_probe(fn, baseline_ctx);
     r->userns_errno = run_probe(fn, userns_ctx);
 }
 
+/* Report the AppArmor profile confining this process, if any. Ubuntu 24.04
+ * ships kernel.apparmor_restrict_unprivileged_userns=1, so a denial here can
+ * come from LSM policy rather than from seccomp or the runtime. Recording it
+ * keeps us from attributing an AppArmor decision to the container runtime. */
+static void print_confinement(const char *prefix) {
+    char buf[256] = {0};
+    int fd = open("/proc/self/attr/current", O_RDONLY);
+    if (fd >= 0) {
+        ssize_t n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n > 0) {
+            char *nl = strchr(buf, '\n');
+            if (nl) *nl = '\0';
+        }
+    }
+    if (buf[0] == '\0') snprintf(buf, sizeof(buf), "none");
+    printf("%sapparmor=%s\n", prefix, buf);
+}
+
+static void print_json(void) {
+    struct utsname uts;
+    if (uname(&uts) != 0) snprintf(uts.release, sizeof(uts.release), "unknown");
+
+    int reached = 0;
+    for (int i = 0; i < result_count; i++)
+        if (is_reached(results[i].ambient_errno)) reached++;
+
+    printf("{\n");
+    printf("  \"label\": \"%s\",\n", run_label);
+    printf("  \"kernel\": \"%s\",\n", uts.release);
+    printf("  \"uid\": %d,\n", getuid());
+    printf("  \"total\": %d,\n", result_count);
+    printf("  \"reached\": %d,\n", reached);
+    printf("  \"probes\": [\n");
+    for (int i = 0; i < result_count; i++) {
+        probe_result_t *r = &results[i];
+        printf("    {\"name\": \"%s\", \"subsystem\": \"%s\", "
+               "\"errno\": \"%s\", \"reached\": %s}%s\n",
+               r->name, r->subsystem, errno_name(r->ambient_errno),
+               is_reached(r->ambient_errno) ? "true" : "false",
+               i + 1 < result_count ? "," : "");
+    }
+    printf("  ]\n");
+    printf("}\n");
+}
+
+static void print_ambient_table(void) {
+    printf("\n%-24s %-12s %-12s %s\n",
+           "PROBE", "RESULT", "REACHED", "SUBSYSTEM");
+    printf("%-24s %-12s %-12s %s\n",
+           "------------------------", "------------", "------------",
+           "---------");
+
+    int reached = 0;
+    for (int i = 0; i < result_count; i++) {
+        probe_result_t *r = &results[i];
+        int ok = is_reached(r->ambient_errno);
+        if (ok) reached++;
+        printf("%-24s %-12s %-12s %s\n",
+               r->name, errno_name(r->ambient_errno),
+               ok ? "yes" : "no", r->subsystem);
+    }
+
+    printf("\n=== SUMMARY (%s) ===\n", run_label);
+    printf("Total probes:       %d\n", result_count);
+    printf("Reachable as-is:    %d / %d\n", reached, result_count);
+}
+
+static void usage(const char *prog) {
+    fprintf(stderr,
+        "usage: %s [--ambient] [--json] [--label NAME]\n"
+        "\n"
+        "  (default)      compare an unprivileged baseline against a\n"
+        "                 self-created user namespace on this host\n"
+        "  --ambient      probe the context this process was handed, without\n"
+        "                 changing uid or creating namespaces. Use this to\n"
+        "                 compare container runtimes against each other.\n"
+        "  --json         emit machine-readable output (implies --ambient)\n"
+        "  --label NAME   tag the run so results can be joined across runs\n",
+        prog);
+}
+
 int main(int argc, char **argv) {
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--ambient") == 0) {
+            ambient_mode = 1;
+        } else if (strcmp(argv[i], "--json") == 0) {
+            json_output = 1;
+            ambient_mode = 1;
+        } else if (strcmp(argv[i], "--label") == 0 && i + 1 < argc) {
+            run_label = argv[++i];
+        } else {
+            usage(argv[0]);
+            return 2;
+        }
+    }
+
+    /* In JSON mode the probe sections would corrupt the document, so park
+     * stdout on /dev/null for the duration and restore it to emit. */
+    int saved_stdout = -1;
+    if (json_output) {
+        fflush(stdout);
+        saved_stdout = dup(STDOUT_FILENO);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            close(devnull);
+        }
+    }
+
     printf("=== User Namespace Attack Surface Probe v2 ===\n");
     struct utsname uts;
     if (uname(&uts) == 0)
@@ -925,8 +1062,15 @@ int main(int argc, char **argv) {
     else
         printf("Kernel: unknown\n");
     printf("PID: %d, UID: %d, GID: %d\n", getpid(), getuid(), getgid());
-    printf("Baseline context: uid 65534 (nobody), no userns\n");
-    printf("Userns context:   uid 0 (mapped from 65534) inside user namespace\n\n");
+    if (ambient_mode) {
+        printf("Mode: ambient (label=%s)\n", run_label);
+        printf("Context: as handed to this process by the runtime\n");
+        print_confinement("Confinement: ");
+        printf("\n");
+    } else {
+        printf("Baseline context: uid 65534 (nobody), no userns\n");
+        printf("Userns context:   uid 0 (mapped from 65534) inside user namespace\n\n");
+    }
 
     /*
      * SECTION 1: Namespace creation
@@ -1063,6 +1207,21 @@ int main(int argc, char **argv) {
     /* ================================================================
      * Print results
      * ================================================================ */
+    if (json_output) {
+        fflush(stdout);
+        if (saved_stdout >= 0) {
+            dup2(saved_stdout, STDOUT_FILENO);
+            close(saved_stdout);
+        }
+        print_json();
+        return 0;
+    }
+
+    if (ambient_mode) {
+        print_ambient_table();
+        return 0;
+    }
+
     printf("\n");
     printf("%-24s %-12s %-12s %-12s %s\n",
            "PROBE", "BASELINE", "USERNS", "DELTA", "SUBSYSTEM");

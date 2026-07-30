@@ -43,6 +43,37 @@ gcc -static -o userns-probe userns-probe.c -lpthread
 ./userns-probe  # must start as root (drops to nobody for baseline)
 ```
 
+#### Ambient mode
+
+The default mode constructs both sides of the comparison itself: it drops to
+`nobody` for the baseline, then calls `unshare(CLONE_NEWUSER)` for the second
+column. That answers "what does creating a user namespace buy an attacker on
+this host."
+
+Ambient mode answers a different question: what can this container reach *as
+the runtime handed it to me*. It runs each probe once, in whatever context it
+was given, with no uid change and no self-created namespaces.
+
+Use it to compare container runtimes against each other. A Sysbox container
+is already uid 0 inside a user namespace; a stock container is uid 0 in the
+init user namespace behind a seccomp filter that denies creating one. The
+runtime sets the context, so the probe must not.
+
+```bash
+./userns-probe --ambient --label docker-runc          # human-readable table
+./userns-probe --json --label docker-sysbox-runc      # machine-readable
+```
+
+`--json` implies `--ambient` and emits one document per run, keyed by probe
+name so multiple runs can be joined into a comparison table. `--label` tags
+the run. The output also records the kernel release and the AppArmor profile
+in effect, so an LSM denial is not mistaken for a runtime decision.
+
+A probe counts as reachable if it returns anything other than `EPERM` or
+`EACCES`. `EINVAL` counts as reachable by design: it means the syscall
+entered the subsystem, parsed its arguments, and rejected them on the merits.
+The code path was reached.
+
 ### deep-probe
 
 Goes beyond reachability testing and exercises the kernel code paths that
@@ -113,6 +144,34 @@ From an unprivileged container on EKS (kernel 6.18):
 - **20 network device types** reachable from user+net namespace
 - **40+ CVEs** from 2020-2025 required user namespaces for exploitation
 - **18 of 40 CVEs** (43%) were in nftables alone
+
+### Container runtime comparison
+
+Measured with ambient mode on one EKS node, Ubuntu 24.04, kernel
+`6.17.0-1019-aws`. Same image, same kernel, only the runtime varies. Raw
+output in [`results/`](results/), manifests in [`k8s/`](k8s/).
+
+| Runtime | Reachable |
+| --- | --- |
+| Docker, default seccomp + AppArmor | 9 / 40 |
+| Kubernetes, `seccompProfile: RuntimeDefault` | 9 / 40 |
+| Kubernetes, no `securityContext` | 13 / 40 |
+| Sysbox (`sysbox-runc` 0.7.0) | 33 / 40 |
+| Privileged | 40 / 40 |
+
+Stock Docker to Sysbox is **24 newly reachable operations, a 267% increase**,
+on an identical kernel. The user namespace primitive alone measured 262%.
+Sysbox gives every container a user namespace by construction, so it inherits
+that surface almost exactly.
+
+Sysbox blocks 7 operations that a privileged container reaches:
+`bpf(PROG_LOAD)`, `bpf(MAP_CREATE)`, `perf_event_open()`, `mknod(char)`,
+`mknod(block)`, `setdomainname()`, and `mount(hugetlbfs)`.
+
+Note that reachability is counted against whichever kernel the workload is
+running on. For runtimes that share the host kernel, that is the host's
+kernel and every other tenant's. For runtimes that boot a kernel per
+workload, it is not.
 
 ## License
 
