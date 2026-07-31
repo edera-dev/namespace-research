@@ -1,0 +1,24 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: probe-runtimedefault
+spec:
+  restartPolicy: Never
+  volumes:
+  - name: src
+    configMap:
+      name: probe-src
+  containers:
+  - name: probe
+    image: gcc:14
+    securityContext:
+      seccompProfile:
+        type: RuntimeDefault
+    volumeMounts:
+    - name: src
+      mountPath: /src
+    command: ["sh","-c"]
+    args:
+    - |
+      gcc -O2 -static -o /tmp/probe /src/userns-probe.c -lpthread
+      /tmp/probe --json --label k8s-runtimedefault
